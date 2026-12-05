@@ -9,6 +9,7 @@ El objetivo de este proyecto es construir un *pipeline* completo de ingeniería 
 Arquitectura de dos vías (**streaming + batch**) que funcionan en paralelo y no deben interferir entre sí.
 
 Tecnologías usadas:
+- MinIO
 - Spark
 - Power BI
 - Kafka
@@ -18,8 +19,8 @@ Tecnologías usadas:
 
 ```mermaid
 graph LR
-    A[Fuente de datos] --> B[Modelado]
-    B --> C[Data Lake]
+    A[Geoportal + AEMET + CKAN] --> B[Recolector / Histórico Parquet]
+    B --> C["MinIO (raw)"]
     C --> D[ETL con Spark]
     D --> E[Pipeline Kafka - Spark - Cassandra]
     E --> F[Orquestación con Airflow]
@@ -158,6 +159,7 @@ Estas son las carpetas del repositorio:
 | dashboard/ | Vacío de momento |
 | etl/ | Vacío de momento |
 | ingesta/ | Script de carga única del histórico de aire |
+| datalake/ | Scripts de subida a MinIO, actualización tras rsync y medida de huecos |
 | recolector/ | Scripts de captura periódica de Geoportal y AEMET |
 | data/raw | Datos ingestados. Parquet almacenado por fechas, histórico, salida de NiFi y ejecuciones.csv |
 | logs/ | Carpeta donde estarán los logs de las ejecuciones |
@@ -195,7 +197,7 @@ Con el **.env.example** que nos descargaremos, lo copiamos al que utiliza el rep
 Levantamos los contenedores en modo *detached* con:
 `docker compose up -d`
 
-Por ahora el único servicio es **Apache NiFi**. Se accede por **HTTPS** (por HTTP da error) en https://localhost:8443/nifi, con el usuario y la contraseña del `docker-compose.yml`.
+Los servicios desplegados son **Apache NiFi** (por **HTTPS** en https://localhost:8443/nifi, con el usuario y la contraseña del `docker-compose.yml`) y **MinIO (Silo)** para el Data Lake (API en http://localhost:9002 y consola web en http://localhost:9003, puertos separados para no chocar con el Proyecto 1).
 
 Para mirar que contenedores tenemos:
 `docker compose ps`
@@ -205,6 +207,27 @@ Para parar el contenedor con:
 Perderemos los datos que no estén guardados en volumenes persistidos
 
 `docker compose down`
+
+## Como subir los datos al Data Lake
+
+Con el contenedor de MinIO levantado (`docker compose up -d minio`), creamos el bucket la primera vez:
+
+```bash
+docker exec -it bigdata-minio-p4 sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc mb local/datalake'
+```
+
+Y ejecutamos desde la raíz del proyecto:
+
+```bash
+./datalake/actualizar_raw.sh    # hace rsync si hay RECOLECTOR_ORIGEN en .env y ejecuta subir_raw.py
+python datalake/medir_huecos.py # lee ejecuciones.csv desde MinIO y saca los huecos por día y fuente
+```
+
+Los Parquet ya subidos a `raw` nunca se sobrescriben, solo se actualiza `_registro/ejecuciones.csv` si cambia de tamaño.
+
+Para comprobar los datos:
+- Consola web de MinIO (Silo) en http://localhost:9003
+- Árbol del bucket con `docker exec -it bigdata-minio-p4 mc tree --depth 3 local/datalake`
 
 ## Bitácora de prácticas
 
@@ -335,10 +358,80 @@ graph LR
 
 ### Bloque 3 - Data Lake
 
-- Objetivo: [ ]
-- Pasos realizados: [ ]
-- Problemas encontrados y solución: [ ]
-- Resultado: [ ]
+- Objetivo: Desplegar un **MinIO (Silo)** propio para el proyecto y subir la zona **raw** de `data/raw` (capturas del recolector e histórico de aire) de forma incremental, automatizada y midiendo los huecos de recogida.
+- Pasos realizados:
+    1. Añadir el servicio `minio` (`pgsty/silo:latest`) al `docker-compose.yml` en los puertos `9002`/`9003` con volumen `minio-p4-data` y levantar el contenedor
+    2. Configurar `mc` dentro del contenedor y crear el bucket `datalake`
+    3. Añadir `MINIO_PASSWORD` al `.env`, instalar `boto3` y `pandas` y probar la conexión con `verificar_conexion.py`
+    4. Crear `subir_raw.py` para subir `trafico`, `calidad_aire` (incluyendo `historico`), `meteo` y `_registro` a `raw/urbano` sin sobrescribir los Parquet ya existentes
+    5. Crear `actualizar_raw.sh` para lanzar `rsync` (cuando hay servidor remoto en `RECOLECTOR_ORIGEN`) y ejecutar `subir_raw.py`
+    6. Crear `medir_huecos.py` para leer `raw/urbano/_registro/ejecuciones.csv` desde MinIO y contar las capturas correctas por día y fuente
+    7. Comprobar el árbol y los tamaños con `mc tree` y `mc du`
+- Problemas encontrados y solución: en [Incidencias resueltas](#incidencias-resueltas)
+- Resultado: Bucket `datalake` desplegado en `bigdata-minio-p4` con la zona `raw/urbano` completa (tráfico, calidad del aire, histórico 2016-2022, meteo y registro).
+
+Consola web de MinIO:
+![Web minio](docs/imagenes_bloque3/web_minio.png)
+
+#### Árbol de zonas y subida incremental
+
+1. Estructura en MinIO (`mc tree`) y tamaño por carpeta (`mc du`)
+
+![Árbol de carpetas](docs/imagenes_bloque3/mc_tree.png)
+![Detalle de objetos](docs/imagenes_bloque3/detalle_objetos.png)
+
+2. Primera y segunda ejecución de `subir_raw.py` (en la segunda omite todo, `raw` no se sobrescribe)
+
+![Primera ejecución subir_raw](docs/imagenes_bloque3/primera_ejecucion_subir_raw.png)
+![Segunda ejecución subir_raw](docs/imagenes_bloque3/segunda_ejecucion_subir_raw.png)
+
+#### Particionado (`fecha` vs `anyo`)
+
+- Se particiona por **`fecha`** (`fecha=AAAA-MM-DD`) porque el recolector genera capturas continuas y las consultas filtran por días o rangos de fechas, usar `anyo` obligaría a leer todo el año en cada consulta.
+- El histórico de aire 2016-2022 es una carga única y se separa por **`origen`** (`origen=2016_2021` y `origen=2021_2022`).
+- En esta práctica no se crea la zona **`trusted`** porque los datos ya llegan en Parquet y la limpieza real (duplicados, fechas intercambiadas, `ih = -1` y compactación de ficheros pequeños) se hace con Spark en el bloque 4.
+
+#### Huecos de la recogida
+
+Capturas correctas (`ok = 1`) frente a las esperadas según la frecuencia real de nuestro cron: **espiras** 24/día, **tramos** 96/día (cada 15 minutos), **aire** 24/día, **meteo** 24/día, **estado** 144/día (cada 10 minutos) y **aemet** 1/día (07:30).
+
+- Periodo analizado: **2026-11-08** a **2026-12-05** (28 días naturales)
+- Días incompletos: **28 de 28** (el cron corre en WSL y solo recoge datos con el PC encendido)
+- Días sin ninguna captura (5): **2026-11-11, 2026-11-13, 2026-11-22, 2026-11-30, 2026-12-01**
+- Son huecos que no se pueden recuperar y habrá que tenerlos en cuenta al limpiar y agregar en el Bloque 4.
+
+| Día | espiras (24) | tramos (96) | aire (24) | meteo (24) | estado (144) | aemet (1) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2026-11-08 | 3 | 12 | 3 | 3 | 18 | 0 |
+| 2026-11-09 | 15 | 60 | 15 | 15 | 90 | 1 |
+| 2026-11-10 | 2 | 9 | 4 | 3 | 15 | 0 |
+| 2026-11-11 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2026-11-12 | 6 | 26 | 7 | 7 | 38 | 0 |
+| 2026-11-13 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2026-11-14 | 7 | 22 | 7 | 7 | 33 | 0 |
+| 2026-11-15 | 1 | 7 | 2 | 2 | 10 | 0 |
+| 2026-11-16 | 16 | 66 | 17 | 17 | 99 | 1 |
+| 2026-11-17 | 15 | 59 | 15 | 15 | 89 | 1 |
+| 2026-11-18 | 1 | 4 | 1 | 1 | 6 | 0 |
+| 2026-11-19 | 7 | 28 | 7 | 7 | 42 | 0 |
+| 2026-11-20 | 3 | 10 | 2 | 2 | 14 | 0 |
+| 2026-11-21 | 5 | 21 | 5 | 5 | 31 | 0 |
+| 2026-11-22 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2026-11-23 | 3 | 14 | 4 | 4 | 20 | 0 |
+| 2026-11-24 | 15 | 60 | 15 | 15 | 90 | 1 |
+| 2026-11-25 | 3 | 13 | 2 | 2 | 18 | 0 |
+| 2026-11-26 | 5 | 23 | 6 | 6 | 33 | 0 |
+| 2026-11-27 | 3 | 13 | 3 | 3 | 19 | 0 |
+| 2026-11-28 | 6 | 24 | 6 | 6 | 36 | 0 |
+| 2026-11-29 | 0 | 1 | 0 | 0 | 1 | 0 |
+| 2026-11-30 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2026-12-01 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2026-12-02 | 3 | 12 | 2 | 2 | 16 | 0 |
+| 2026-12-03 | 7 | 18 | 4 | 4 | 27 | 0 |
+| 2026-12-04 | 3 | 12 | 3 | 3 | 18 | 0 |
+| 2026-12-05 | 4 | 17 | 3 | 3 | 25 | 0 |
+
+![Ejecución medir_huecos](docs/imagenes_bloque3/ejecucion_medir_huecos.png)
 
 ### Bloque 4 - Procesamiento con Spark
 
@@ -401,13 +494,17 @@ Las 2–3 decisiones de diseño más importantes, con la alternativa descartada.
 
 | Decisión | Alternativa descartada | Motivo |
 | --- | --- | --- |
-| [] | [] | [] |
+| MinIO propio para P4 en puertos `9002`/`9003` (`bigdata-minio-p4`) | Compartir el contenedor de P1 | Mantener cada proyecto aislado y poder levantar ambos a la vez sin choques de puertos |
+| Filtrar en `subir_raw.py` solo `trafico`, `calidad_aire`, `meteo` y `_registro` | Subir todo `data/raw` | Evita subir al Data Lake los más de 1200 JSON de la prueba de NiFi y los JSON viejos de octubre |
+| Particionar por `fecha` (y `origen` en histórico) | Particionar por `anyo` | Las consultas de tráfico y aire filtran por días o meses, con `anyo` habría que leer todo el año |
 
 ### Incidencias resueltas
 
 | Problema | Causa | Solución |
 | --- | --- | --- |
-| [] | [] | [] |
+| `list_objects_v2` solo devolvía 1000 objetos | Límite por página de S3/MinIO y hay más de 1700 ficheros | Usar `s3.get_paginator("list_objects_v2")` |
+|  `_registro/ejecuciones.csv` quedaba desactualizado en MinIO | Si no se sobrescribe nunca, no entran las ejecuciones nuevas | Actualizar solo ese CSV si cambia de tamaño, manteniendo inmutables todos los Parquet |
+| `mc alias set` fallaba con `${MINIO_PASSWORD}` | Esa variable no existe dentro del contenedor de Silo | Usar `"$MINIO_ROOT_USER"` y `"$MINIO_ROOT_PASSWORD"` |
 
 ## Resultado final
 
