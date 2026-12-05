@@ -11,5 +11,19 @@ services:
       - nifi-data:/opt/nifi/nifi-current/conf
       - ./data/raw/nifi:/opt/nifi/datos
 
+  minio:
+    image: pgsty/silo:latest
+    container_name: bigdata-minio-p4
+    ports:
+      - "9002:9000"
+      - "9003:9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-admin1234}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-p4-data:/data
+
 volumes:
   nifi-data:
+  minio-p4-data:
